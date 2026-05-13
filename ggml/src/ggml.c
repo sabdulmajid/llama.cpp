@@ -1183,6 +1183,19 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_I8_S,
         .nrows                    = 1,
     },
+    [GGML_TYPE_I2_SR] = {
+        .type_name                = "i2_sr",
+        .blck_size                = 1,
+        .type_size                = sizeof(int8_t),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_i2_s,
+        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_i2_i8_s,
+        .gemv                     = (ggml_gemv_t) ggml_gemv_i2_i8_s,
+        .gemm                     = (ggml_gemm_t) ggml_gemm_i2_i8_s,
+        .nrows                    = 1,
+        .ncols                    = 4,
+        .vec_dot_type             = GGML_TYPE_I8_S,
+    },
     [GGML_TYPE_I8_S] = {
         .type_name                = "i8_s",
         .blck_size                = 1,
@@ -3484,6 +3497,9 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
         if(tensor->type == GGML_TYPE_I2_S || tensor->type == GGML_TYPE_TL1) {
             nbytes = nbytes / 4 + 32;
+        }
+        else if(tensor->type == GGML_TYPE_I2_SR) {
+            nbytes = nbytes / 4 + ggml_nrows(tensor) * sizeof(float) + 32;
         }
         else if (tensor->type == GGML_TYPE_TL2) {
             nbytes = (tensor->ne[0] - 256) * tensor->ne[1] / 3 * 5 / 8 + 256 * tensor->ne[1] / 2 * 4 / 8;
@@ -12454,7 +12470,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
-    const float * scale      = (float * )((uint8_t*) (src0->data) + (ne00 * ne01 / 4));
+    const bool src0_is_i2_s  = src0->type == GGML_TYPE_I2_S;
+    const bool src0_is_i2_sr = src0->type == GGML_TYPE_I2_SR;
+    const float * scale      = (float * )((uint8_t*) (src0->data) + (ggml_nelements(src0) / 4));
     const float * act_scales = (const float*) ((const char *) wdata + (ne11 * ne10));
     const int32_t * act_sums   = (const int32_t*) ((const char *) act_scales + (ne11) * sizeof(float));
 
@@ -12501,7 +12519,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //     }
                 // }
 
-                if (src0->type == GGML_TYPE_I2_S && iir0 + blck_0 - 1 < ir0_end) {
+                if ((src0_is_i2_s || src0_is_i2_sr) && iir0 + blck_0 - 1 < ir0_end) {
                     // 16 rows per vector dot product, so we can process 16 rows at a time blck == 16
                     // this is a bit of a hack, we should probably have a better way to handle this
                     vec_dot(ne00, &tmp[0], 1, 
@@ -12509,16 +12527,20 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         src1_col_de, 0, 16);
                     
                     // post compute activation scaling
+                    const int64_t scale_base = iir0 + i02 * ne01 + i03 * ne01 * ne02;
                     for (int row = 0; row < 16; row++) {
-                        tmp[row] = (tmp[row] - act_sums[i1]) / (act_scales[i1]) * (*scale);
+                        const float weight_scale = src0_is_i2_sr ? scale[scale_base + row] : scale[0];
+                        tmp[row] = (tmp[row] - act_sums[i1]) / (act_scales[i1]) * weight_scale;
                     }
                 }
                 else
                 {
                     for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
-                        if (src0->type == GGML_TYPE_I2_S) {
+                        if (src0_is_i2_s || src0_is_i2_sr) {
                             vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_row + ir0 * nb01 / 4, 0, src1_col_de, 0, 1);
-                            tmp[ir0 - iir0] = (tmp[ir0 - iir0]  - act_sums[i1]) / (act_scales[i1]) * (*scale);
+                            const int64_t scale_row = ir0 + i02 * ne01 + i03 * ne01 * ne02;
+                            const float weight_scale = src0_is_i2_sr ? scale[scale_row] : scale[0];
+                            tmp[ir0 - iir0] = (tmp[ir0 - iir0]  - act_sums[i1]) / (act_scales[i1]) * weight_scale;
                         } else {
                             vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                         }
@@ -13162,7 +13184,7 @@ UseGgmlGemm1:;
                     i11_processed = ne11 - ne11 % 4;
                 }
                 for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
-                    if (src0->type == GGML_TYPE_I2_S) {
+                    if (src0->type == GGML_TYPE_I2_S || src0->type == GGML_TYPE_I2_SR) {
                         quantize_row_i8_s((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11), (void *) (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1), ne10, act_scales + i11, act_sums + i11);
                     } else {
                         from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
@@ -13255,21 +13277,29 @@ UseGgmlGemm2:;
         src0_end   = (src0_end   % matmul_num_cols) ? src0_end   + matmul_num_cols - (src0_end   % matmul_num_cols): src0_end;
         if (src0_start >= src0_end) return;
 
+        const bool src0_is_i2_s  = src0->type == GGML_TYPE_I2_S;
+        const bool src0_is_i2_sr = src0->type == GGML_TYPE_I2_SR;
+
         // If there are more than three rows in src1, use gemm; otherwise, use gemv.
         if (gemm && (ne11 > 3)) {
-            if (src0->type == GGML_TYPE_I2_S) {
-                float tmp[(src0_end - src0_start)*(ne11 - ne11 % 4)];
-                const float * scale      = (float * )((uint8_t*) (src0->data) + (ne00 * ne01 / 4));
+            if (src0_is_i2_s || src0_is_i2_sr) {
+                const int64_t n_rows = src0_end - src0_start;
+                const int64_t n_cols = ne11 - ne11 % 4;
+                float * tmp = (float *) malloc((size_t) n_rows * n_cols * sizeof(float));
+                GGML_ASSERT(tmp != NULL);
+                const float * scale      = (float * )((uint8_t*) (src0->data) + (ggml_nelements(src0) / 4));
                 const float * act_scales = (const float*) ((const char *) src1_wdata + (ne11 * ne10));
                 const int32_t * act_sums   = (const int32_t*) ((const char *) act_scales + (ne11) * sizeof(float));
-                gemm(ne00, &tmp[0], src0_end - src0_start, (const char *) src0->data + src0_start * nb01 / 4,
-                    (const char *) src1_wdata, ne11 - ne11 % 4, src0_end - src0_start);
-                for (int col = 0; col < ne11 - ne11 % 4; col++) {
-                    for (int row = 0; row < src0_end - src0_start; row++) {
-                        tmp[col * (src0_end - src0_start) + row] = (tmp[col * (src0_end - src0_start) + row] - act_sums[col]) / (act_scales[col]) * (*scale);
+                gemm(ne00, &tmp[0], n_rows, (const char *) src0->data + src0_start * nb01 / 4,
+                    (const char *) src1_wdata, n_cols, n_rows);
+                for (int col = 0; col < n_cols; col++) {
+                    for (int row = 0; row < n_rows; row++) {
+                        const float weight_scale = src0_is_i2_sr ? scale[src0_start + row] : scale[0];
+                        tmp[col * n_rows + row] = (tmp[col * n_rows + row] - act_sums[col]) / (act_scales[col]) * weight_scale;
                     }
-                    memcpy((float *)((char *) dst->data + (col * nb1)) + src0_start, tmp + col * (src0_end - src0_start), (src0_end - src0_start) * sizeof(float));
+                    memcpy((float *)((char *) dst->data + (col * nb1)) + src0_start, tmp + col * n_rows, n_rows * sizeof(float));
                 }
+                free(tmp);
             }
             else {
                 gemm(ne00, (float *)((char *) dst->data) + src0_start, ne01, (const char *) src0->data + src0_start * nb01,
@@ -13277,19 +13307,23 @@ UseGgmlGemm2:;
             }
         }
         for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
-            if (src0->type == GGML_TYPE_I2_S) {
-                float tmp[src0_end - src0_start];
-                const float * scale      = (float * )((uint8_t*) (src0->data) + (ne00 * ne01 / 4));
+            if (src0_is_i2_s || src0_is_i2_sr) {
+                const int64_t n_rows = src0_end - src0_start;
+                float * tmp = (float *) malloc((size_t) n_rows * sizeof(float));
+                GGML_ASSERT(tmp != NULL);
+                const float * scale      = (float * )((uint8_t*) (src0->data) + (ggml_nelements(src0) / 4));
                 const float * act_scales = (const float*) ((const char *) src1_wdata + (ne11 * ne10));
                 const int32_t * act_sums   = (const int32_t*) ((const char *) act_scales + (ne11) * sizeof(float));
                 gemv(ne00, &tmp[0], ne01,
                     (const char *) src0->data + src0_start * nb01 / 4,
                     (const char *) src1_wdata + (src1_col_stride * iter),
-                    1, src0_end - src0_start);
-                for (int row = 0; row < src0_end - src0_start; row++) {
-                    tmp[row] = (tmp[row] - act_sums[iter]) / (act_scales[iter]) * (*scale);
+                    1, n_rows);
+                for (int row = 0; row < n_rows; row++) {
+                    const float weight_scale = src0_is_i2_sr ? scale[src0_start + row] : scale[0];
+                    tmp[row] = (tmp[row] - act_sums[iter]) / (act_scales[iter]) * weight_scale;
                 }
-                memcpy((float *)((char *) dst->data + (iter * nb1)) + src0_start, tmp, (src0_end - src0_start) * sizeof(float));
+                memcpy((float *)((char *) dst->data + (iter * nb1)) + src0_start, tmp, n_rows * sizeof(float));
+                free(tmp);
             }
             else {
                 gemv(ne00, (float *)((char *) dst->data + (iter * nb1)) + src0_start, ne01,
@@ -14100,7 +14134,8 @@ static void ggml_compute_forward_get_rows_i2_s(
 
     const uint8_t * base = (const uint8_t *) src0->data;
     const size_t packed_bytes_total = (size_t) (ggml_nelements(src0) / 4);
-    const float  scl = *(const float *)(base + packed_bytes_total);
+    const float * scl = (const float *)(base + packed_bytes_total);
+    const bool row_scale = src0->type == GGML_TYPE_I2_SR;
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
@@ -14110,9 +14145,11 @@ static void ggml_compute_forward_get_rows_i2_s(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
+        const int64_t scale_row = i01 + i11*ne01 + i12*ne01*ne11;
+
         dequantize_row_i2_s(
                 (const void *) ((char *) src0->data + i01*nb01/4 + i11*nb02/4 + i12*nb03/4),
-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc, scl);
+                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc, row_scale ? scl[scale_row] : scl[0]);
     }
 }
 
@@ -14288,6 +14325,7 @@ static void ggml_compute_forward_get_rows(
                 ggml_compute_forward_get_rows_f32(params, dst);
             } break;
         case GGML_TYPE_I2_S:
+        case GGML_TYPE_I2_SR:
             ggml_compute_forward_get_rows_i2_s(params, dst);
             break;
         default:
@@ -14854,6 +14892,7 @@ static void ggml_compute_forward_clamp(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_I2_S:
+        case GGML_TYPE_I2_SR:
         case GGML_TYPE_TL1:
         case GGML_TYPE_TL2:
         case GGML_TYPE_I8_S:
@@ -22655,6 +22694,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQ2_0:   result = quantize_tq2_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         // each quantize a row, will put a scale in next row first 4B, will diminish by next quantize.
         case GGML_TYPE_I2_S:    result = quantize_i2_s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_I2_SR:   result = quantize_i2_sr(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XXS: result = quantize_iq2_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XS:  result = quantize_iq2_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ3_XXS: result = quantize_iq3_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
@@ -22691,6 +22731,8 @@ size_t ggml_quantize_chunk(
 
     if (type == GGML_TYPE_I2_S) {
         result = nrows * row_size / 4 + 32;
+    } else if (type == GGML_TYPE_I2_SR) {
+        result = nrows * row_size / 4 + nrows * sizeof(float) + 32;
     } else {
         GGML_ASSERT(result == nrows * row_size);
     }
