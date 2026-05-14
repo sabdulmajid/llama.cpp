@@ -3502,7 +3502,8 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
             nbytes = nbytes / 4 + ggml_nrows(tensor) * sizeof(float) + 32;
         }
         else if (tensor->type == GGML_TYPE_TL2) {
-            nbytes = (tensor->ne[0] - 256) * tensor->ne[1] / 3 * 5 / 8 + 256 * tensor->ne[1] / 2 * 4 / 8;
+            const int64_t nrows = ggml_nrows(tensor);
+            nbytes = (tensor->ne[0] - 256) * nrows / 3 * 5 / 8 + 256 * nrows / 2 * 4 / 8;
             if (nbytes % 32 != 0) nbytes = 32 - nbytes % 32 + nbytes;
             nbytes += 32;
         }
