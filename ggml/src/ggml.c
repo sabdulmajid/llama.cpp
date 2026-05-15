@@ -13382,6 +13382,9 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_from_float_t const from_float      = type_traits[vec_dot_type].from_float;
     int64_t           const matmul_num_cols = type_traits[type].ncols;
     ggml_gemv_t       const gemv            = type_traits[type].gemv;
+    const bool src0_is_i2_s                 = src0->type == GGML_TYPE_I2_S;
+    const bool src0_is_i2_sr                = src0->type == GGML_TYPE_I2_SR;
+    const bool src0_is_i2                   = src0_is_i2_s || src0_is_i2_sr;
 
     // we don't support permuted src0 or src1
     GGML_ASSERT(nb00 == ggml_type_size(type));
@@ -13396,10 +13399,13 @@ static void ggml_compute_forward_mul_mat_id(
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
+    const int64_t src1_vec_count = ne11*ne12*ne13;
+    const size_t src1_qbytes = ggml_row_size(vec_dot_type, ggml_nelements(src1));
+    const size_t src1_aux_bytes = src0_is_i2 ? src1_vec_count*(sizeof(float) + sizeof(int32_t)) : 0;
 
     char * wdata_src1_end = (src1->type == vec_dot_type) ?
             (char *) params->wdata :
-            (char *) params->wdata + GGML_PAD(ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
+            (char *) params->wdata + GGML_PAD(src1_qbytes + src1_aux_bytes, sizeof(int64_t));
 
     struct mmid_row_mapping {
         int32_t i1;
@@ -13416,15 +13422,23 @@ static void ggml_compute_forward_mul_mat_id(
         const size_t nbw2 = nbw1*ne11;
         const size_t nbw3 = nbw2*ne12;
 
-        assert(params->wsize >= ne13*nbw3);
+        GGML_ASSERT(params->wsize >= GGML_PAD(ne13*nbw3 + src1_aux_bytes, sizeof(int64_t)));
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
+
+        float * act_scales = src0_is_i2 ? (float *) (wdata + ne13*nbw3) : NULL;
+        int32_t * act_sums = src0_is_i2 ? (int32_t *) (act_scales + src1_vec_count) : NULL;
 
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                               ne10);
+                    float * src1_row = (float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
+                    void * dst_row = (void *) (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1);
+                    if (src0_is_i2) {
+                        const int64_t act_idx = i11 + i12*ne11 + i13*ne12*ne11;
+                        quantize_row_i8_s(src1_row, dst_row, ne10, act_scales + act_idx, act_sums + act_idx);
+                    } else {
+                        from_float(src1_row, dst_row, ne10);
+                    }
                 }
             }
         }
@@ -13459,15 +13473,18 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a*nb02;
+        const char * src0_cur = (const char *) src0->data + (src0_is_i2 ? cur_a*nb02/4 : cur_a*nb02);
 
         const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const float * weight_scales = src0_is_i2 ? (const float *) ((const uint8_t *) src0->data + ggml_nelements(src0)/4) : NULL;
+        const float * act_scales = (src0_is_i2 && src1->type != vec_dot_type) ? (const float *) ((const char *) params->wdata + src1_qbytes) : NULL;
+        const int32_t * act_sums = act_scales ? (const int32_t *) (act_scales + src1_vec_count) : NULL;
 
         const int64_t nr0 = ne01; // src0 rows
         const int64_t nr1 = cne1; // src1 rows
 
-        if (((ggml_n_dims(src0) - 1) == 2) && gemv) {
+        if (((ggml_n_dims(src0) - 1) == 2) && gemv && !src0_is_i2) {
             int64_t src0_cur_start = (ith * ne01) / nth;
             int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
             src0_cur_start = (src0_cur_start % matmul_num_cols) ? src0_cur_start + matmul_num_cols - (src0_cur_start % matmul_num_cols): src0_cur_start;
@@ -13543,6 +13560,7 @@ static void ggml_compute_forward_mul_mat_id(
                     //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
                     //       the original src1 data pointer, so we should index using the indices directly
                     // TODO: this is a bit of a hack, we should probably have a better way to handle this
+                    const int64_t act_idx = i11 + i12*ne11;
                     const char * src1_col = (const char *) wdata +
                         (src1_cont || src1->type != vec_dot_type
                         ? (i11      + i12*ne11)*row_size
@@ -13555,7 +13573,16 @@ static void ggml_compute_forward_mul_mat_id(
                     //}
 
                     for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir011; ++ir0) {
-                        vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                        if (src0_is_i2) {
+                            vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01/4, 0, src1_col, 0, 1);
+                            const int64_t scale_row = ir0 + cur_a*ne01;
+                            const float weight_scale = src0_is_i2_sr ? weight_scales[scale_row] : weight_scales[0];
+                            const float act_scale = act_scales ? act_scales[act_idx] : 1.0f;
+                            const int32_t act_sum = act_sums ? act_sums[act_idx] : 0;
+                            tmp[ir0 - iir0] = (tmp[ir0 - iir0] - act_sum) / act_scale * weight_scale;
+                        } else {
+                            vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                        }
                     }
 
                     memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir011) - iir0)*sizeof(float));
@@ -20521,9 +20548,13 @@ struct ggml_cplan ggml_graph_plan(
                     const enum ggml_type vec_dot_type = type_traits[src0->type].vec_dot_type;
                     if (src1->type != vec_dot_type) {
                         cur += ggml_row_size(vec_dot_type, ggml_nelements(src1));
+                        if (src0->type == GGML_TYPE_I2_S || src0->type == GGML_TYPE_I2_SR) {
+                            const int64_t src1_vec_count = src1->ne[1]*src1->ne[2]*src1->ne[3];
+                            cur += src1_vec_count*(sizeof(float) + sizeof(int32_t));
+                        }
                     }
                     const int n_as = src0->ne[2];
-                    cur += GGML_PAD(cur, sizeof(int64_t));       // align
+                    cur = GGML_PAD(cur, sizeof(int64_t));        // align
                     cur += n_as * sizeof(int64_t);               // matrix_row_counts
                     cur += n_as * src1->ne[2] * sizeof(int64_t); // matrix_rows
                 } break;
