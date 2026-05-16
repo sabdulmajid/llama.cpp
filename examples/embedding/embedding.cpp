@@ -265,30 +265,40 @@ int main(int argc, char ** argv) {
 
     // break into batches
     int e = 0; // number of embeddings already stored
-    int s = 0; // number of prompts in current batch
-    for (int k = 0; k < n_prompts; k++) {
-        // clamp to n_batch tokens
-        auto & inp = inputs[k];
-
-        const uint64_t n_toks = inp.size();
-
-        // encode if at capacity
-        if (batch.n_tokens + n_toks > n_batch) {
-            float * out = emb + e * n_embd;
-            batch_decode(ctx, batch, out, s, n_embd, params.embd_normalize);
-            e += pooling_type == LLAMA_POOLING_TYPE_NONE ? batch.n_tokens : s;
-            s = 0;
+    if (params.embd_sequential) {
+        for (int k = 0; k < n_prompts; k++) {
             common_batch_clear(batch);
+            batch_add_seq(batch, inputs[k], 0);
+            float * out = emb + e * n_embd;
+            batch_decode(ctx, batch, out, 1, n_embd, params.embd_normalize);
+            e += pooling_type == LLAMA_POOLING_TYPE_NONE ? batch.n_tokens : 1;
+        }
+    } else {
+        int s = 0; // number of prompts in current batch
+        for (int k = 0; k < n_prompts; k++) {
+            // clamp to n_batch tokens
+            auto & inp = inputs[k];
+
+            const uint64_t n_toks = inp.size();
+
+            // encode if at capacity
+            if (batch.n_tokens + n_toks > n_batch) {
+                float * out = emb + e * n_embd;
+                batch_decode(ctx, batch, out, s, n_embd, params.embd_normalize);
+                e += pooling_type == LLAMA_POOLING_TYPE_NONE ? batch.n_tokens : s;
+                s = 0;
+                common_batch_clear(batch);
+            }
+
+            // add to batch
+            batch_add_seq(batch, inp, s);
+            s += 1;
         }
 
-        // add to batch
-        batch_add_seq(batch, inp, s);
-        s += 1;
+        // final batch
+        float * out = emb + e * n_embd;
+        batch_decode(ctx, batch, out, s, n_embd, params.embd_normalize);
     }
-
-    // final batch
-    float * out = emb + e * n_embd;
-    batch_decode(ctx, batch, out, s, n_embd, params.embd_normalize);
 
     if (params.embd_out.empty()) {
         LOG("\n");
