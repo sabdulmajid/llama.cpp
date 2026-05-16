@@ -180,7 +180,8 @@ int main(int argc, char ** argv) {
     }
 
     // allocate output
-    const int n_embd = llama_n_embd(model);
+    const int n_cls = llama_n_cls(model);
+    const int n_embd = (n_cls > 0 && pooling_type == LLAMA_POOLING_TYPE_LAST) ? n_cls : llama_n_embd(model);
     std::vector<float> embeddings(n_embd_count * n_embd, 0);
     float * emb = embeddings.data();
 

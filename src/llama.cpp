@@ -303,6 +303,7 @@ enum llm_kv {
     LLM_KV_EXPERT_USED_COUNT,
     LLM_KV_EXPERT_SHARED_COUNT,
     LLM_KV_EXPERT_WEIGHTS_SCALE,
+    LLM_KV_CLASSIFIER_LABEL_COUNT,
     LLM_KV_POOLING_TYPE,
     LLM_KV_LOGIT_SCALE,
     LLM_KV_DECODER_START_TOKEN_ID,
@@ -419,6 +420,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EXPERT_USED_COUNT,                 "%s.expert_used_count"                 },
     { LLM_KV_EXPERT_SHARED_COUNT,               "%s.expert_shared_count"               },
     { LLM_KV_EXPERT_WEIGHTS_SCALE,              "%s.expert_weights_scale"              },
+    { LLM_KV_CLASSIFIER_LABEL_COUNT,             "%s.classifier_label_count"            },
     { LLM_KV_POOLING_TYPE,                      "%s.pooling_type"                      },
     { LLM_KV_LOGIT_SCALE,                       "%s.logit_scale"                       },
     { LLM_KV_DECODER_START_TOKEN_ID,            "%s.decoder_start_token_id"            },
@@ -1406,6 +1408,7 @@ static const std::map<llm_arch, std::map<llm_tensor, const char *>> LLM_TENSOR_N
             { LLM_TENSOR_FFN_UP_EXPS,     "blk.%d.ffn_up_exps" },
             { LLM_TENSOR_ATTN_SUB_NORM,   "blk.%d.attn_sub_norm" },
             { LLM_TENSOR_FFN_SUB_NORM,    "blk.%d.ffn_sub_norm" },
+            { LLM_TENSOR_CLS,             "cls" },
         },
     },
     {
@@ -2462,6 +2465,7 @@ struct llama_hparams {
     uint32_t n_embd_head_v; // dimension of values (d_v) aka n_embd_head
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
+    uint32_t n_cls = 0;        // sequence-classification labels
     uint32_t n_vocab_type = 0; // for BERT-style token types
     uint32_t n_rel_attn_bkts = 0;
 
@@ -2535,6 +2539,7 @@ struct llama_hparams {
         if (this->n_embd_head_v != other.n_embd_head_v) return true;
         if (this->n_expert      != other.n_expert)      return true;
         if (this->n_expert_used != other.n_expert_used) return true;
+        if (this->n_cls         != other.n_cls)         return true;
 
         if (this->n_head_arr    != other.n_head_arr)    return true;
         if (this->n_head_kv_arr != other.n_head_kv_arr) return true;
@@ -6159,6 +6164,8 @@ static void llm_load_hparams(
         case LLM_ARCH_BITNET_QWEN:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_CLASSIFIER_LABEL_COUNT,       hparams.n_cls,          false);
+                ml.get_key(LLM_KV_POOLING_TYPE,                 hparams.pooling_type,   false);
 
                 switch (hparams.n_layer) {
                     case 24: model.type = e_model::MODEL_700M; break; // Qwen2.5-0.5B BitDistill retrofit
@@ -7067,6 +7074,7 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
         LLAMA_LOG_INFO("%s: n_ff             = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_ff(il); }, hparams.n_layer).c_str());
         LLAMA_LOG_INFO("%s: n_expert         = %u\n",     __func__, hparams.n_expert);
         LLAMA_LOG_INFO("%s: n_expert_used    = %u\n",     __func__, hparams.n_expert_used);
+        LLAMA_LOG_INFO("%s: n_cls            = %u\n",     __func__, hparams.n_cls);
         LLAMA_LOG_INFO("%s: causal attn      = %d\n",     __func__, hparams.causal_attn);
         LLAMA_LOG_INFO("%s: pooling type     = %d\n",     __func__, hparams.pooling_type);
         LLAMA_LOG_INFO("%s: rope type        = %d\n",     __func__, hparams.rope_type);
@@ -7337,6 +7345,7 @@ static bool llm_load_tensors(
                         if (model.output == NULL) {
                             model.output = ml.create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
                         }
+
                     }
 
                     for (int i = 0; i < n_layer; ++i) {
@@ -7423,6 +7432,7 @@ static bool llm_load_tensors(
                         if (model.output == NULL) {
                             model.output = ml.create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
                         }
+
                     }
 
                     for (int i = 0; i < n_layer; ++i) {
@@ -8770,6 +8780,11 @@ static bool llm_load_tensors(
                         // if output is NULL, init from the input tok embed
                         if (model.output == NULL) {
                             model.output = ml.create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
+                        }
+
+                        if (model.arch == LLM_ARCH_BITNET_QWEN && hparams.n_cls > 0) {
+                            model.cls   = ml.create_tensor(ctx_output, tn(LLM_TENSOR_CLS, "weight"), {n_embd, hparams.n_cls}, llama_model_loader::TENSOR_NOT_REQUIRED);
+                            model.cls_b = ml.create_tensor(ctx_output, tn(LLM_TENSOR_CLS, "bias"),   {hparams.n_cls},         llama_model_loader::TENSOR_NOT_REQUIRED);
                         }
                     }
 
@@ -10648,6 +10663,13 @@ struct llm_build_context {
                 {
                     struct ggml_tensor * inp_cls = build_inp_cls();
                     cur = ggml_get_rows(ctx0, inp, inp_cls);
+                    if (model.cls != nullptr && hparams.n_cls > 0) {
+                        cur = ggml_mul_mat(ctx0, model.cls, cur);
+                        if (model.cls_b != nullptr) {
+                            cur = ggml_add(ctx0, cur, model.cls_b);
+                        }
+                        cb(cur, "result_cls_logits", -1);
+                    }
                 } break;
             case LLAMA_POOLING_TYPE_RANK:
                 {
@@ -17572,6 +17594,10 @@ static int llama_decode_internal(
 
     const int64_t n_embd  = hparams.n_embd;
     const int64_t n_vocab = hparams.n_vocab;
+    const int64_t n_embd_out =
+        cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE && hparams.n_cls > 0 && model.cls != nullptr
+        ? hparams.n_cls
+        : n_embd;
 
     uint32_t n_outputs = 0;
     uint32_t n_outputs_prev = 0;
@@ -17766,8 +17792,8 @@ static int llama_decode_internal(
                             if (embd_seq_out.find(seq_id) != embd_seq_out.end()) {
                                 continue;
                             }
-                            embd_seq_out[seq_id].resize(n_embd);
-                            ggml_backend_tensor_get_async(backend_embd, embd, embd_seq_out[seq_id].data(), (n_embd*seq_id)*sizeof(float), n_embd*sizeof(float));
+                            embd_seq_out[seq_id].resize(n_embd_out);
+                            ggml_backend_tensor_get_async(backend_embd, embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_id)*sizeof(float), n_embd_out*sizeof(float));
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_RANK:
@@ -20101,6 +20127,10 @@ int32_t llama_n_ctx_train(const struct llama_model * model) {
 
 int32_t llama_n_embd(const struct llama_model * model) {
     return model->hparams.n_embd;
+}
+
+int32_t llama_n_cls(const struct llama_model * model) {
+    return model->hparams.n_cls;
 }
 
 int32_t llama_n_layer(const struct llama_model * model) {
