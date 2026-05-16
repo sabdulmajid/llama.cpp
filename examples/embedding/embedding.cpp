@@ -9,6 +9,11 @@
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
 
+#include <cerrno>
+#include <cctype>
+#include <climits>
+#include <cstdlib>
+
 static std::vector<std::string> split_lines(const std::string & s, const std::string & separator = "\n") {
     std::vector<std::string> lines;
     size_t start = 0;
@@ -23,6 +28,71 @@ static std::vector<std::string> split_lines(const std::string & s, const std::st
     lines.push_back(s.substr(start)); // Add the last part
 
     return lines;
+}
+
+static bool parse_token_ids_prompt(const std::string & prompt, std::vector<int32_t> & tokens, std::string & error) {
+    static const std::string prefix = "token_ids:";
+    if (prompt.rfind(prefix, 0) != 0) {
+        return false;
+    }
+
+    tokens.clear();
+    size_t pos = prefix.size();
+    auto skip_ws = [&]() {
+        while (pos < prompt.size() && std::isspace(static_cast<unsigned char>(prompt[pos]))) {
+            ++pos;
+        }
+    };
+
+    skip_ws();
+    if (pos < prompt.size() && prompt[pos] == '[') {
+        ++pos;
+    }
+
+    while (pos < prompt.size()) {
+        skip_ws();
+        if (pos < prompt.size() && prompt[pos] == ']') {
+            ++pos;
+            break;
+        }
+        if (pos >= prompt.size()) {
+            break;
+        }
+
+        char * end = nullptr;
+        errno = 0;
+        const long value = std::strtol(prompt.c_str() + pos, &end, 10);
+        if (end == prompt.c_str() + pos || errno == ERANGE || value < INT32_MIN || value > INT32_MAX) {
+            error = "invalid token_ids prompt near byte " + std::to_string(pos);
+            return true;
+        }
+        tokens.push_back(static_cast<int32_t>(value));
+        pos = static_cast<size_t>(end - prompt.c_str());
+
+        skip_ws();
+        if (pos < prompt.size() && prompt[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < prompt.size() && prompt[pos] == ']') {
+            ++pos;
+            break;
+        }
+        if (pos < prompt.size()) {
+            error = "expected comma or closing bracket in token_ids prompt near byte " + std::to_string(pos);
+            return true;
+        }
+    }
+
+    skip_ws();
+    if (pos != prompt.size()) {
+        error = "unexpected trailing content in token_ids prompt near byte " + std::to_string(pos);
+        return true;
+    }
+    if (tokens.empty()) {
+        error = "token_ids prompt is empty";
+    }
+    return true;
 }
 
 static void batch_add_seq(llama_batch & batch, const std::vector<int32_t> & tokens, llama_seq_id seq_id) {
@@ -135,7 +205,15 @@ int main(int argc, char ** argv) {
     // tokenize the prompts and trim
     std::vector<std::vector<int32_t>> inputs;
     for (const auto & prompt : prompts) {
-        auto inp = common_tokenize(ctx, prompt, true, true);
+        std::vector<int32_t> inp;
+        std::string token_ids_error;
+        const bool token_ids_prompt = parse_token_ids_prompt(prompt, inp, token_ids_error);
+        if (!token_ids_prompt) {
+            inp = common_tokenize(ctx, prompt, true, true);
+        } else if (!token_ids_error.empty()) {
+            LOG_ERR("%s: %s\n", __func__, token_ids_error.c_str());
+            return 1;
+        }
         if (inp.size() > n_batch) {
             LOG_ERR("%s: number of tokens in input line (%lld) exceeds batch size (%lld), increase batch size and re-run\n",
                     __func__, (long long int) inp.size(), (long long int) n_batch);
