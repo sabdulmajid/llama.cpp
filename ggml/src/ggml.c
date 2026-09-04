@@ -13286,21 +13286,19 @@ UseGgmlGemm2:;
             if (src0_is_i2_s || src0_is_i2_sr) {
                 const int64_t n_rows = src0_end - src0_start;
                 const int64_t n_cols = ne11 - ne11 % 4;
-                float * tmp = (float *) malloc((size_t) n_rows * n_cols * sizeof(float));
-                GGML_ASSERT(tmp != NULL);
                 const float * scale      = (float * )((uint8_t*) (src0->data) + (ggml_nelements(src0) / 4));
                 const float * act_scales = (const float*) ((const char *) src1_wdata + (ne11 * ne10));
                 const int32_t * act_sums   = (const int32_t*) ((const char *) act_scales + (ne11) * sizeof(float));
-                gemm(ne00, &tmp[0], n_rows, (const char *) src0->data + src0_start * nb01 / 4,
+                float * dst_start = (float *) dst->data + src0_start;
+                gemm(ne00, dst_start, ne01, (const char *) src0->data + src0_start * nb01 / 4,
                     (const char *) src1_wdata, n_cols, n_rows);
                 for (int col = 0; col < n_cols; col++) {
+                    float * dst_col = (float *)((char *) dst->data + col * nb1) + src0_start;
                     for (int row = 0; row < n_rows; row++) {
                         const float weight_scale = src0_is_i2_sr ? scale[src0_start + row] : scale[0];
-                        tmp[col * n_rows + row] = (tmp[col * n_rows + row] - act_sums[col]) / (act_scales[col]) * weight_scale;
+                        dst_col[row] = (dst_col[row] - act_sums[col]) / act_scales[col] * weight_scale;
                     }
-                    memcpy((float *)((char *) dst->data + (col * nb1)) + src0_start, tmp + col * n_rows, n_rows * sizeof(float));
                 }
-                free(tmp);
             }
             else {
                 gemm(ne00, (float *)((char *) dst->data) + src0_start, ne01, (const char *) src0->data + src0_start * nb01,
@@ -13310,21 +13308,18 @@ UseGgmlGemm2:;
         for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
             if (src0_is_i2_s || src0_is_i2_sr) {
                 const int64_t n_rows = src0_end - src0_start;
-                float * tmp = (float *) malloc((size_t) n_rows * sizeof(float));
-                GGML_ASSERT(tmp != NULL);
                 const float * scale      = (float * )((uint8_t*) (src0->data) + (ggml_nelements(src0) / 4));
                 const float * act_scales = (const float*) ((const char *) src1_wdata + (ne11 * ne10));
                 const int32_t * act_sums   = (const int32_t*) ((const char *) act_scales + (ne11) * sizeof(float));
-                gemv(ne00, &tmp[0], ne01,
+                float * dst_col = (float *)((char *) dst->data + iter * nb1) + src0_start;
+                gemv(ne00, dst_col, ne01,
                     (const char *) src0->data + src0_start * nb01 / 4,
                     (const char *) src1_wdata + (src1_col_stride * iter),
                     1, n_rows);
                 for (int row = 0; row < n_rows; row++) {
                     const float weight_scale = src0_is_i2_sr ? scale[src0_start + row] : scale[0];
-                    tmp[row] = (tmp[row] - act_sums[iter]) / (act_scales[iter]) * weight_scale;
+                    dst_col[row] = (dst_col[row] - act_sums[iter]) / act_scales[iter] * weight_scale;
                 }
-                memcpy((float *)((char *) dst->data + (iter * nb1)) + src0_start, tmp, n_rows * sizeof(float));
-                free(tmp);
             }
             else {
                 gemv(ne00, (float *)((char *) dst->data + (iter * nb1)) + src0_start, ne01,
