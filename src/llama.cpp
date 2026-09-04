@@ -15457,6 +15457,13 @@ struct llm_build_context {
                 LLM_NORM_RMS, cb, -1);
         cb(cur, "result_norm", -1);
 
+        // A sequence-classification request consumes result_norm in
+        // append_pooling(). Avoid materializing unused vocabulary logits.
+        if (lctx.cparams.embeddings && model.cls != nullptr && hparams.n_cls > 0) {
+            ggml_build_forward_expand(gf, cur);
+            return gf;
+        }
+
         // lm_head
         cur = llm_build_lora_mm(lctx, ctx0, model.tok_embd, cur);
         cb(cur, "result_output", -1);
