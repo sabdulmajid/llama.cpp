@@ -921,6 +921,7 @@ static const std::map<llm_arch, std::map<llm_tensor, const char *>> LLM_TENSOR_N
             { LLM_TENSOR_FFN_GATE,        "blk.%d.ffn_gate" },
             { LLM_TENSOR_FFN_DOWN,        "blk.%d.ffn_down" },
             { LLM_TENSOR_FFN_UP,          "blk.%d.ffn_up" },
+            { LLM_TENSOR_CLS,             "cls" },
         },
     },
     {
@@ -5820,6 +5821,8 @@ static void llm_load_hparams(
         case LLM_ARCH_QWEN2:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_CLASSIFIER_LABEL_COUNT,       hparams.n_cls,          false);
+                ml.get_key(LLM_KV_POOLING_TYPE,                 hparams.pooling_type,   false);
                 switch (hparams.n_layer) {
                     case 24: model.type = hparams.n_embd == 1024 ? e_model::MODEL_0_5B : e_model::MODEL_1B; break;
                     case 32: model.type = e_model::MODEL_7B; break;
@@ -7949,6 +7952,10 @@ static bool llm_load_tensors(
                         // if output is NULL, init from the input tok embed
                         if (model.output == NULL) {
                             model.output = ml.create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
+                        }
+                        if (hparams.n_cls > 0) {
+                            model.cls   = ml.create_tensor(ctx_output, tn(LLM_TENSOR_CLS, "weight"), {n_embd, hparams.n_cls}, llama_model_loader::TENSOR_NOT_REQUIRED);
+                            model.cls_b = ml.create_tensor(ctx_output, tn(LLM_TENSOR_CLS, "bias"),   {hparams.n_cls},         llama_model_loader::TENSOR_NOT_REQUIRED);
                         }
                     }
 
@@ -12533,6 +12540,13 @@ struct llm_build_context {
                 model.output_norm, NULL,
                 LLM_NORM_RMS, cb, -1);
         cb(cur, "result_norm", -1);
+
+        // A sequence-classification request consumes result_norm in
+        // append_pooling(). Avoid materializing unused vocabulary logits.
+        if (lctx.cparams.embeddings && model.cls != nullptr && hparams.n_cls > 0) {
+            ggml_build_forward_expand(gf, cur);
+            return gf;
+        }
 
         // lm_head
         cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);
