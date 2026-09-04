@@ -751,6 +751,15 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_TL2_SR] = {
+        .type_name                = "tl2_sr",
+        .blck_size                = 1,
+        .type_size                = sizeof(int8_t),
+        .is_quantized             = false,
+        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
         .blck_size                = 1,
@@ -3501,10 +3510,13 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         else if(tensor->type == GGML_TYPE_I2_SR) {
             nbytes = nbytes / 4 + ggml_nrows(tensor) * sizeof(float) + 32;
         }
-        else if (tensor->type == GGML_TYPE_TL2) {
+        else if (tensor->type == GGML_TYPE_TL2 || tensor->type == GGML_TYPE_TL2_SR) {
             const int64_t nrows = ggml_nrows(tensor);
             nbytes = (tensor->ne[0] - 256) * nrows / 3 * 5 / 8 + 256 * nrows / 2 * 4 / 8;
             if (nbytes % 32 != 0) nbytes = 32 - nbytes % 32 + nbytes;
+            if (tensor->type == GGML_TYPE_TL2_SR) {
+                nbytes += nrows * sizeof(float);
+            }
             nbytes += 32;
         }
     }
@@ -12784,6 +12796,8 @@ static void ggml_compute_forward_mul_mat(
         char * wdata = params->wdata;
 
         struct bitnet_tensor_extra * wt = src0->extra;
+        const bool row_scale = src0->type == GGML_TYPE_TL2_SR;
+        const int scale_stride = row_scale ? 1 : 0;
         char * cur_wdata = wdata;
         bitnet_float_type * bitnet_f_ptr = wdata;
         if (sizeof(bitnet_float_type) == 2) {
@@ -12868,7 +12882,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 512, ne01, ne00, three_k, ((uint8_t *)(wt->qweights) + w_offset),
                             sign + sign_offset,
                             three_qlut + i * 512 * three_k / 3 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + i * 512,
                             act_output + dst_offset + i * 512 * ne01);
         }
@@ -12884,7 +12899,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 512, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
                             two_qlut + i * 512 * two_k / 2 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + i * 512,
                             act_output + two_dst_offset + i * 512 * ne01);
         }   
@@ -12902,7 +12918,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 256, ne01, ne00, three_k, ((uint8_t *)(wt->qweights) + w_offset),
                             sign + sign_offset,
                             three_qlut + bs512_num * 512 * three_k / 3 * 32 + i * 256 * three_k / 3 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + i * 256,
                             act_output + dst_offset + bs512_num * 512 * ne01 + i * 256 * ne01);
         }
@@ -12918,7 +12935,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 256, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
                             two_qlut + bs512_num * 512 * two_k / 2 * 32 + i * 256 * two_k / 2 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + i * 256,
                             act_output + two_dst_offset + bs512_num * 512 * ne01 + i * 256 * ne01);
         }   
@@ -12937,7 +12955,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 128, ne01, ne00, three_k, ((uint8_t *)(wt->qweights) + w_offset),
                             sign + sign_offset,
                             three_qlut + bs512_num * 512 * three_k / 3 * 32 + bs256_num * 256 * three_k / 3 * 32 + i * 128 * three_k / 3 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256 + i * 128,
                             act_output + dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01 + i * 128 * ne01);
         }
@@ -12953,7 +12972,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 128, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
                             two_qlut + bs512_num * 512 * two_k / 2 * 32 + bs256_num * 256 * two_k / 2 * 32 + i * 128 * two_k / 2 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256 + i * 128,
                             act_output + two_dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01 + i * 128 * ne01);
         }   
@@ -12974,7 +12994,8 @@ static void ggml_compute_forward_mul_mat(
                             sign + sign_offset,
                             three_qlut + bs512_num * 512 * three_k / 3 * 32 + bs256_num * 256 * three_k / 3 * 32\
                              + bs128_num * 128 * three_k / 3 * 32 + i * 32 * three_k / 3 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256 + bs128_num * 128 + i * 32,
                             act_output + dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01 + bs128_num * 128 * ne01 + i * 32 * ne01);
         }
@@ -12989,9 +13010,10 @@ static void ggml_compute_forward_mul_mat(
 
             ggml_qgemm_lut( 32, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
-                            two_qlut + bs512_num * 512 * two_k / 3 * 32 + bs256_num * 256 * two_k / 3 * 32\
+                            two_qlut + bs512_num * 512 * two_k / 2 * 32 + bs256_num * 256 * two_k / 2 * 32\
                              + bs128_num * 128 * two_k / 2 * 32 + i * 32 * two_k / 2 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256 + bs128_num * 128 + i * 32,
                             act_output + two_dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01 + bs128_num * 128 * ne01 + i * 32 * ne01);
         }   
@@ -13013,7 +13035,8 @@ static void ggml_compute_forward_mul_mat(
                             three_qlut + bs512_num * 512 * three_k / 3 * 32 + bs256_num * 256 * three_k / 3 * 32\
                              + bs128_num * 128 * three_k / 3 * 32 + bs32_num * 32 * three_k / 3 * 32\
                             + i * 8 * three_k / 3 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256\
                              + bs128_num * 128 + bs32_num * 32 + i * 8,
                             act_output + dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01\
@@ -13031,10 +13054,11 @@ static void ggml_compute_forward_mul_mat(
 
             ggml_qgemm_lut( 8, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
-                            two_qlut + bs512_num * 512 * two_k / 3 * 32 + bs256_num * 256 * two_k / 3 * 32\
+                            two_qlut + bs512_num * 512 * two_k / 2 * 32 + bs256_num * 256 * two_k / 2 * 32\
                              + bs128_num * 128 * two_k / 2 * 32 + bs32_num * 32 * two_k / 2 * 32\
                              + i * 8 * two_k / 2 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256\
                              + bs128_num * 128 + bs32_num * 32 + i * 8,
                             act_output + two_dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01\
@@ -13059,7 +13083,8 @@ static void ggml_compute_forward_mul_mat(
                             three_qlut + bs512_num * 512 * three_k / 3 * 32 + bs256_num * 256 * three_k / 3 * 32 + \
                             bs128_num * 128 * three_k / 3 * 32 + bs32_num * 32 * three_k / 3 * 32\
                             + bs8_num * 8 * three_k / 3 * 32 + i * 1 * three_k / 3 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256\
                              + bs128_num * 128 + bs32_num * 32 + bs8_num * 8 + i * 1,
                             act_output + dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01\
@@ -13078,10 +13103,11 @@ static void ggml_compute_forward_mul_mat(
 
             ggml_qgemm_lut( 1, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
-                            two_qlut + bs512_num * 512 * two_k / 3 * 32 + bs256_num * 256 * two_k / 3 * 32\
+                            two_qlut + bs512_num * 512 * two_k / 2 * 32 + bs256_num * 256 * two_k / 2 * 32\
                              + bs128_num * 128 * two_k / 2 * 32 + bs32_num * 32 * two_k / 2 * 32\
                              + bs8_num * 8 * two_k / 2 * 32 + i * 1 * two_k / 2 * 32,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales + bs512_num * 512 + bs256_num * 256\
                              + bs128_num * 128 + bs32_num * 32 + bs8_num * 8 + i * 1,
                             act_output + two_dst_offset + bs512_num * 512 * ne01 + bs256_num * 256 * ne01\
@@ -13102,7 +13128,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 1, ne01, ne00, three_k, ((uint8_t *)(wt->qweights) + w_offset),
                             sign + sign_offset,
                             three_qlut,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales,
                             act_output + dst_offset);
         }
@@ -13118,7 +13145,8 @@ static void ggml_compute_forward_mul_mat(
             ggml_qgemm_lut( 1, ne01, ne00, two_k, two_A + two_w_offset, 
                             NULL,
                             two_qlut,
-                            wt->scales,
+                            wt->scales + (row_scale ? i_tile * c_tile_size : 0),
+                            scale_stride,
                             lut_scales,
                             act_output + two_dst_offset);
         }        
@@ -14918,6 +14946,7 @@ static void ggml_compute_forward_clamp(
         case GGML_TYPE_I2_SR:
         case GGML_TYPE_TL1:
         case GGML_TYPE_TL2:
+        case GGML_TYPE_TL2_SR:
         case GGML_TYPE_I8_S:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:

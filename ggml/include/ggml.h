@@ -395,6 +395,7 @@ extern "C" {
         GGML_TYPE_TL1      = 38,
         GGML_TYPE_TL2      = 39,
         GGML_TYPE_I2_SR    = 40,
+        GGML_TYPE_TL2_SR   = 41,
         GGML_TYPE_COUNT,
     };
 

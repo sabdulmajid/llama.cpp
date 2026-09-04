@@ -1460,6 +1460,7 @@ class GGMLQuantizationType(IntEnum):
     TL1     = 38
     TL2     = 39
     I2_SR   = 40
+    TL2_SR  = 41
 
 
 # TODO: add GGMLFileType from ggml_ftype in ggml.h
@@ -1510,6 +1511,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_TL2           = 39
     MOSTLY_I2_S          = 40  # except 1d tensors
     MOSTLY_I2_SR         = 41  # except 1d tensors; row-scale I2_S layout
+    MOSTLY_TL2_SR        = 42  # except 1d tensors; row-scale TL2 layout
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -1593,6 +1595,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.TL1:      (4, 1),
     GGMLQuantizationType.TL2:      (4, 1),
     GGMLQuantizationType.I2_SR:    (4, 1),
+    GGMLQuantizationType.TL2_SR:   (4, 1),
 }
 
 

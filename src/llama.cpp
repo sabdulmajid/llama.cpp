@@ -4658,6 +4658,7 @@ struct llama_model_loader {
                 case GGML_TYPE_TQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ2_0;   break;
                 case GGML_TYPE_I2_S:    ftype = LLAMA_FTYPE_MOSTLY_I2_S;   break;
                 case GGML_TYPE_I2_SR:   ftype = LLAMA_FTYPE_MOSTLY_I2_SR;  break;
+                case GGML_TYPE_TL2_SR:  ftype = LLAMA_FTYPE_MOSTLY_TL2_SR; break;
                 case GGML_TYPE_IQ2_XXS: ftype = LLAMA_FTYPE_MOSTLY_IQ2_XXS; break;
                 case GGML_TYPE_IQ2_XS:  ftype = LLAMA_FTYPE_MOSTLY_IQ2_XS;  break;
                 case GGML_TYPE_IQ2_S:   ftype = LLAMA_FTYPE_MOSTLY_IQ2_S;   break;
@@ -5407,6 +5408,7 @@ static std::string llama_model_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQ2_0:    return "TQ2_0 - 2.06 bpw ternary";
         case LLAMA_FTYPE_MOSTLY_I2_S:    return "I2_S - 2 bpw ternary";
         case LLAMA_FTYPE_MOSTLY_I2_SR:   return "I2_SR - 2 bpw ternary row-scale";
+        case LLAMA_FTYPE_MOSTLY_TL2_SR:  return "TL2_SR - lookup-table ternary row-scale";
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS:  return "IQ2_XXS - 2.0625 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:   return "IQ2_XS - 2.3125 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ2_S:    return "IQ2_S - 2.5 bpw";
@@ -9350,6 +9352,22 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
         }
+#if defined(GGML_BITNET_X86_TL2)
+        if (model.ftype == LLAMA_FTYPE_MOSTLY_TL2_SR) {
+            std::string artifact_kernel_config;
+            ml.get_key("bitnet.tl2_sr.kernel_config_sha256", artifact_kernel_config);
+            const std::string runtime_kernel_config = ggml_bitnet_tl2_kernel_config_sha256();
+            if (artifact_kernel_config != runtime_kernel_config) {
+                throw std::runtime_error(
+                    "TL2_SR kernel-layout mismatch: artifact requires " + artifact_kernel_config +
+                    ", runtime provides " + runtime_kernel_config);
+            }
+        }
+#else
+        if (model.ftype == LLAMA_FTYPE_MOSTLY_TL2_SR) {
+            throw std::runtime_error("TL2_SR requires a runtime built with GGML_BITNET_X86_TL2");
+        }
+#endif
         try {
             llm_load_vocab(ml, model);
         } catch(const std::exception & e) {
@@ -19102,7 +19120,8 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                 new_type = params->output_tensor_type;
             }
 
-            if (tensor->type == GGML_TYPE_TL1 || tensor->type == GGML_TYPE_TL2) {
+            if (tensor->type == GGML_TYPE_TL1 || tensor->type == GGML_TYPE_TL2 ||
+                tensor->type == GGML_TYPE_TL2_SR) {
                 // no need quantize for i2
                 new_type = tensor->type;
             }
